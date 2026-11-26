@@ -1,5 +1,9 @@
 *
-!.config/**/*
+!.config/
+!.config/rex/
+!.config/rex/**
+!.config/zsh/
+!.config/zsh/**
 !.profile
 !.tmux.conf
 !Brewfile

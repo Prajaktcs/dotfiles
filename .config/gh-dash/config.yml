@@ -89,6 +89,10 @@ keybindings:
         zsh -ic 'cd "$HOME/Documents/Projects/${1##*/}" && lazygit'
         -- '{{.RepoName}}'
   prs:
+    - key: a
+      builtin: approve
+    - key: v
+      builtin: assign
     - key: E
       name: edit PR in Vim
       command: GH_EDITOR=vim gh pr edit '{{.PrNumber}}' --repo '{{.RepoName}}'
@@ -98,7 +102,7 @@ keybindings:
     - key: C
       name: review PR in worktree with Claude
       command: >
-        zsh -ic 'wtmux "PR-$1" --repo "$HOME/Documents/Projects/${2##*/}" --pr "https://github.com/$2/pull/$1"'
+        zsh -ic 'wtrex "PR-$1" --repo "$HOME/Documents/Projects/${2##*/}" --pr "https://github.com/$2/pull/$1" --detach'
         -- '{{.PrNumber}}' '{{.RepoName}}'
 
 

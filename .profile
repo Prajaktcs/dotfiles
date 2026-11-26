@@ -147,7 +147,9 @@ function num_of_prs_today() {
 autoload -Uz +X compinit && compinit
 autoload -Uz +X bashcompinit && bashcompinit
 source "${XDG_CONFIG_HOME:-$HOME/.config}/zsh/wtmux.zsh"
-compdef _wtmux wtmux
+source "${XDG_CONFIG_HOME:-$HOME/.config}/zsh/wtherdr.zsh"
+source "${XDG_CONFIG_HOME:-$HOME/.config}/zsh/wtrex.zsh"
+compdef _wtmux wtmux wtherdr wtrex
 
 alias ls=eza
 alias z=zoxide
@@ -167,3 +169,29 @@ source ~/.keys
 
 
 . "$HOME/.atuin/bin/env"
+
+# Kill tmux sessions whose names match an extended regex. The session-closed hook fires for each one.
+kill_tmux() {
+  if [ -z "$1" ]; then
+    echo "usage: kill_tmux <regex>" >&2
+    return 1
+  fi
+  local current="" matches s
+  [ -n "$TMUX" ] && current=$(tmux display-message -p '#{session_name}')
+  matches=$(tmux list-sessions -F '#{session_name}' 2>/dev/null | grep -E -- "$1")
+  if [ -z "$matches" ]; then
+    echo "no sessions match: $1" >&2
+    return 1
+  fi
+  echo "$matches"
+  printf 'Kill these sessions? [y/N] '
+  read -r reply
+  case "$reply" in [yY]*) ;; *) return 1 ;; esac
+  # Kill the current session last, because killing it also ends this shell.
+  echo "$matches" | while IFS= read -r s; do
+    [ "$s" = "$current" ] || tmux kill-session -t "=$s"
+  done
+  if [ -n "$current" ] && echo "$matches" | grep -qxF -- "$current"; then
+    tmux kill-session -t "=$current"
+  fi
+}

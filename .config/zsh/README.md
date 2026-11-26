@@ -12,9 +12,13 @@ wtmux PR-42 --pr https://github.com/owner/repo/pull/42
 wtmux my-task --repo ~/code/repo --base origin/main
 ```
 
-Worktrees are placed beside the main checkout in `<repo>-worktrees/<name>`, on `wt/<name>` branches. New branches start at `HEAD` unless `--base` is supplied. PR checkout uses detached HEAD. Session names include a checkout-path checksum to distinguish repositories. Existing sessions reattach without rerunning checkout or setup; older session naming schemes are not migrated.
+Worktrees are placed beside the main checkout in `<repo>-worktrees/<name>`, on `<prefix>/<name>` branches. The prefix is `$WTMUX_BRANCH_PREFIX`, or `$USER` if that variable is not set. An existing `wt/<name>` branch is reused. New branches start at `HEAD` unless `--base` is supplied. PR checkout uses detached HEAD. Session names include a checkout-path checksum to distinguish repositories. Existing sessions reattach without rerunning checkout or setup; older session naming schemes are not migrated.
 
-The session has `claude`, `omp`, and `vim` windows. For PRs, Claude receives `/pr-review <URL>` and Neovim opens `:Octo <URL>`. The Claude `pr-review` skill must be installed separately. Ordinary sessions launch each tool without an initial prompt.
+The session has `claude` and `vim` windows. For PRs, Claude receives `/harness-changeset-review:changeset-review <URL>` and Neovim opens `:Octo <URL>`. The Claude `harness-changeset-review` skill must be installed separately. Ordinary sessions launch each tool without an initial prompt.
+
+`wtherdr` takes the same arguments and uses the same worktrees and setup hook. It opens a herdr workspace with the label `<repo>/<name>` and the `claude`, `omp`, and `vim` tabs. If that workspace exists, `wtherdr` focuses it. A herdr server must be running. Outside herdr, `wtherdr` attaches after it creates the workspace. The tmux session-close cleanup does not apply to herdr workspaces.
+
+`wtrex` takes the same arguments and uses the same worktrees and setup hook. It creates a Rex session labelled `<repo>/<name>` with `claude` and `vim` windows, and makes the `claude` window active. The session and its windows appear as a tree in Rex's sidebar. If that session exists, `wtrex` goes to it without rerunning checkout or setup. Inside Rex, `wtmux` delegates to `wtrex`; outside Rex it drives tmux as before. Going to a session needs Remote Control, under Rex Settings > Rex Server. Without it, `wtrex` creates the session and prints where to find it. The tmux session-close cleanup does not apply to Rex sessions. `wtrex-kill <name>` closes all windows of that session. With no name, it closes the current session. The worktree and branch stay.
 
 An optional private shell function can perform repository-specific setup:
 

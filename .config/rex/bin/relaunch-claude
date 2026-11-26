@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Relaunch Claude in Rex panes that a server restart left as bare shells.
+
+Rex restores session layouts but not the programs that ran in them, so a pane
+that held Claude comes back as a shell in the same directory. init.lua starts
+this script at every server start. For each window labelled claude whose pane
+is an idle shell, it types the command that resumes the Claude session
+belonging to that directory. It runs once per server instance, so a config
+reload does not restart a Claude the user quit on purpose.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+SHELLS = frozenset({"zsh", "-zsh", "bash", "-bash", "sh", "-sh", "fish", "-fish"})
+CLAUDE_NAMES = frozenset({"claude", "claude.exe"})
+WINDOW_LABELS = frozenset({"claude"})
+UUID_IN = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+HOME = os.path.expanduser("~")
+PROJECTS_DIR = os.environ.get(
+    "REX_RELAUNCH_PROJECTS_DIR", os.path.join(HOME, ".claude", "projects")
+)
+COMMAND = os.environ.get("REX_RELAUNCH_COMMAND", "claude")
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "rex"
+)
+STATE_FILE = os.path.join(STATE_DIR, "relaunch-claude.instance")
+LOG_FILE = os.path.join(STATE_DIR, "relaunch-claude.log")
+BUNDLED_REX = os.path.join(
+    HOME,
+    "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current",
+    "Rex Server.app/Contents/MacOS/rex",
+)
+
+
+def rex_binary() -> str:
+    """Find the rex CLI, which is not on the server's PATH by default."""
+    override = os.environ.get("REX_RELAUNCH_REX_BIN")
+    if override:
+        return override
+    found = shutil.which("rex")
+    if found:
+        return found
+    return BUNDLED_REX
+
+
+def log(message: str) -> None:
+    """Append a line to the log, since this runs detached with no terminal."""
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n")
+    except OSError:
+        pass
+
+
+class RexError(Exception):
+    pass
+
+
+def rex(server: str, *args: str, check: bool = True) -> str:
+    """Run the rex CLI against the chosen server and return its output."""
+    argv = [rex_binary()]
+    if server:
+        argv += ["-S", server]
+    argv += list(args)
+    result = subprocess.run(
+        argv, capture_output=True, text=True, timeout=30, check=False
+    )
+    if check and result.returncode != 0:
+        raise RexError(f"{' '.join(args)}: {result.stderr.strip()}")
+    return result.stdout
+
+
+def server_instance(server: str) -> str:
+    """Return the running server's instance ID, or an empty string."""
+    try:
+        status = rex(server, "server", "status")
+    except RexError:
+        return ""
+    for line in status.splitlines():
+        if line.startswith("instance:"):
+            return line.split(":", 1)[1].strip()
+    return ""
+
+
+def wait_for_server(server: str, seconds: float) -> str:
+    """Poll for the server until it answers, and return its instance ID."""
+    deadline = time.monotonic() + seconds
+    while True:
+        instance = server_instance(server)
+        if instance or time.monotonic() >= deadline:
+            return instance
+        time.sleep(1)
+
+
+def already_ran(instance: str) -> bool:
+    try:
+        with open(STATE_FILE, encoding="utf-8") as handle:
+            return handle.read().strip() == instance
+    except OSError:
+        return False
+
+
+def record_run(instance: str) -> None:
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(instance + "\n")
+    os.replace(tmp, STATE_FILE)
+
+
+def claude_session_ids(cwd: str) -> list[str]:
+    """List the Claude session IDs recorded for a directory, newest first."""
+    ranked: list[tuple[float, str]] = []
+    seen_dirs: set[str] = set()
+    for raw in (cwd, os.path.realpath(cwd)):
+        directory = os.path.join(PROJECTS_DIR, raw.replace("/", "-"))
+        if directory in seen_dirs or not os.path.isdir(directory):
+            continue
+        seen_dirs.add(directory)
+        for name in os.listdir(directory):
+            match = UUID_IN.search(name)
+            if not match or not name.endswith(".jsonl"):
+                continue
+            path = os.path.join(directory, name)
+            try:
+                ranked.append((os.path.getmtime(path), match.group(0)))
+            except OSError:
+                continue
+    ranked.sort(reverse=True)
+    ordered: list[str] = []
+    for _, session_id in ranked:
+        if session_id not in ordered:
+            ordered.append(session_id)
+    return ordered
+
+
+def resume_command(session_id: str) -> str:
+    if session_id:
+        return f"DISABLE_AUTOUPDATER=1 {COMMAND} --resume {session_id}"
+    return f"DISABLE_AUTOUPDATER=1 {COMMAND} --continue"
+
+
+def idle_panes(server: str, session_id: str) -> list[tuple[str, str]]:
+    """Return (block_id, cwd) for each idle shell in a claude window."""
+    view = json.loads(rex(server, "session", "inspect", session_id, "--json"))
+    labels = {
+        window["window_id"]: (window.get("label") or "").strip().lower()
+        for window in view.get("windows") or []
+    }
+    blocks = json.loads(rex(server, "block", "ls", "-s", session_id, "--json"))
+    found: list[tuple[str, str]] = []
+    busy: set[str] = set()
+    for block in blocks.get("blocks") or []:
+        window_id = block.get("window_id")
+        block_label = (block.get("label") or "").strip().lower()
+        if (
+            labels.get(window_id) not in WINDOW_LABELS
+            and block_label not in WINDOW_LABELS
+        ):
+            continue
+        block_id = block["block_id"]
+        args = json.dumps({"block_id": block_id})
+        try:
+            process = json.loads(
+                rex(
+                    server,
+                    "api",
+                    "call",
+                    "-s",
+                    session_id,
+                    "com.superlogical.terminal.process",
+                    args,
+                )
+            )
+        except (RexError, ValueError):
+            continue
+        foreground = process.get("foreground") or process.get("child") or {}
+        name = foreground.get("name") or ""
+        if name in CLAUDE_NAMES:
+            busy.add(window_id)
+            continue
+        if name not in SHELLS:
+            continue
+        cwd = foreground.get("cwd") or ""
+        if cwd:
+            found.append((block_id, cwd))
+    return [(block_id, cwd) for block_id, cwd in found if block_id not in busy]
+
+
+def relaunch(server: str, dry_run: bool) -> int:
+    sessions = json.loads(rex(server, "ls", "--json")).get("sessions") or []
+    used: set[str] = set()
+    started = 0
+    for session in sessions:
+        session_id = session["session_id"]
+        try:
+            panes = idle_panes(server, session_id)
+        except (RexError, ValueError) as error:
+            print(f"relaunch-claude: {session.get('label')}: {error}", file=sys.stderr)
+            continue
+        for block_id, cwd in panes:
+            chosen = ""
+            for candidate in claude_session_ids(cwd):
+                if candidate not in used:
+                    chosen = candidate
+                    used.add(candidate)
+                    break
+            command = resume_command(chosen)
+            if dry_run:
+                print(f"{session.get('label')} {block_id} {cwd}: {command}")
+                started += 1
+                continue
+            rex(server, "send", "-s", session_id, "-b", block_id, command)
+            rex(server, "send-key", "-s", session_id, "-b", block_id, "enter")
+            started += 1
+    return started
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--server", default="", help="rex server address, for testing")
+    parser.add_argument(
+        "--wait", type=float, default=30.0, help="seconds to wait for the server"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the commands instead of sending them",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="run even if this server instance was handled",
+    )
+    options = parser.parse_args()
+
+    instance = wait_for_server(options.server, options.wait)
+    if not instance:
+        print("relaunch-claude: no Rex server answered", file=sys.stderr)
+        log("no Rex server answered")
+        return 1
+    if not options.force and not options.dry_run and already_ran(instance):
+        return 0
+    started = relaunch(options.server, options.dry_run)
+    if not options.dry_run:
+        record_run(instance)
+        log(f"instance {instance}: relaunched {started} pane(s)")
+    print(f"relaunch-claude: {started} pane(s)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
