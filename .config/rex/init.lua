@@ -66,7 +66,6 @@ rex.action{
 
 rex.bind("ctrl+a>n", "tab_next_in_session")
 rex.bind("ctrl+a>p", "tab_previous_in_session")
-rex.bind("ctrl+a>l", "client.tab.recent.in_session")
 rex.bind("ctrl+a>w", "pane.go_to")
 for index = 1, 9 do
   rex.bind("ctrl+a>" .. index, "tab_goto_in_session", { index = index })
